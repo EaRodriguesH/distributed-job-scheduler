@@ -1,0 +1,72 @@
+name: distributed-job-scheduler
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-scheduler_db}
+      POSTGRES_USER: ${POSTGRES_USER:-scheduler_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-scheduler_dev_pass}
+    ports:
+      - "${POSTGRES_PORT:-5435}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-scheduler_user} -d ${POSTGRES_DB:-scheduler_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  scheduler-node-1:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-scheduler_db}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-scheduler_user}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-scheduler_dev_pass}
+      SCHEDULER_WORKER_ID: worker-node-1
+      SCHEDULER_WORKER_ENABLED: "true"
+      SCHEDULER_WORKER_POLL_MS: 1000
+      SCHEDULER_PLANNER_MS: 3000
+    ports:
+      - "${NODE1_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  scheduler-node-2:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      scheduler-node-1:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-scheduler_db}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-scheduler_user}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-scheduler_dev_pass}
+      SCHEDULER_WORKER_ID: worker-node-2
+      SCHEDULER_WORKER_ENABLED: "true"
+      SCHEDULER_WORKER_POLL_MS: 1000
+      SCHEDULER_PLANNER_MS: 3000
+    ports:
+      - "${NODE2_PORT:-8081}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    depends_on:
+      - scheduler-node-1
+      - scheduler-node-2
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"

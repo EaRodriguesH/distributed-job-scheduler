@@ -1,0 +1,52 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: distributed-job-scheduler
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/scheduler_db}
+    username: ${SPRING_DATASOURCE_USERNAME:scheduler_user}
+    password: ${SPRING_DATASOURCE_PASSWORD:scheduler_dev_pass}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:15}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+scheduler:
+  worker:
+    enabled: ${SCHEDULER_WORKER_ENABLED:true}
+    id: ${SCHEDULER_WORKER_ID:worker-local-1}
+    batch-size: ${SCHEDULER_WORKER_BATCH_SIZE:10}
+    poll-interval-ms: ${SCHEDULER_WORKER_POLL_MS:1000}
+    heartbeat-interval-ms: ${SCHEDULER_WORKER_HEARTBEAT_MS:5000}
+    lease-reclaim-interval-ms: ${SCHEDULER_LEASE_RECLAIM_MS:10000}
+    planner-interval-ms: ${SCHEDULER_PLANNER_MS:5000}
+    concurrency: ${SCHEDULER_WORKER_CONCURRENCY:4}
+    default-lease-seconds: ${SCHEDULER_DEFAULT_LEASE_SECONDS:30}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    tags:
+      application: ${spring.application.name}
+      worker_id: ${scheduler.worker.id}
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
