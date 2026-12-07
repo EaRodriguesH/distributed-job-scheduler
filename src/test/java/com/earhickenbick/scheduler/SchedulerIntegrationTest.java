@@ -13,7 +13,7 @@ import com.earhickenbick.scheduler.domain.model.JobStatus;
 import com.earhickenbick.scheduler.infrastructure.persistence.DeadLetterJobRepository;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobDefinitionRepository;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobExecutionRepository;
-import com.earhickenbick.scheduler.infrastructure.security.ApiKeyAuthFilter;
+import com.earhickenbick.scheduler.infrastructure.security.ApiKeyAuthInterceptor;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,6 +29,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -107,9 +108,20 @@ class SchedulerIntegrationTest {
                 .andExpect(status().isUnauthorized());
 
         mockMvc.perform(post("/api/v1/jobs")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, "wrong-key")
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, "wrong-key")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"name\":\"unauth\",\"handlerType\":\"NOOP\"}"))
+                .andExpect(status().isUnauthorized());
+
+        // Encoded and matrix-param path bypass attempts must also return 401
+        mockMvc.perform(post(URI.create("/%61pi/v1/jobs"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"bypass1\",\"handlerType\":\"NOOP\"}"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post(URI.create("/api;x=1/v1/jobs"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"bypass2\",\"handlerType\":\"NOOP\"}"))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -131,7 +143,7 @@ class SchedulerIntegrationTest {
                 """;
 
         String response = mockMvc.perform(post("/api/v1/jobs")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(createBody))
                 .andExpect(status().isCreated())
@@ -143,17 +155,17 @@ class SchedulerIntegrationTest {
         String jobId = mapper.readTree(response).get("id").asText();
 
         mockMvc.perform(post("/api/v1/jobs/" + jobId + "/pause")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY))
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PAUSED"));
 
         mockMvc.perform(post("/api/v1/jobs/" + jobId + "/resume")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY))
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("ACTIVE"));
 
         String firstTrigger = mockMvc.perform(post("/api/v1/jobs/" + jobId + "/trigger")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .header("Idempotency-Key", "manual-run-001")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
@@ -161,7 +173,7 @@ class SchedulerIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
 
         String secondTrigger = mockMvc.perform(post("/api/v1/jobs/" + jobId + "/trigger")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .header("Idempotency-Key", "manual-run-001")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
@@ -223,7 +235,7 @@ class SchedulerIntegrationTest {
     void validatesInputsAndRejectsReservedPrefixesAndInvalidSort() throws Exception {
         // Invalid JSON payload on create
         mockMvc.perform(post("/api/v1/jobs")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"name\":\"bad-json\",\"handlerType\":\"NOOP\",\"payloadJson\":\"{not-json\"}"))
                 .andExpect(status().isBadRequest());
@@ -233,7 +245,7 @@ class SchedulerIntegrationTest {
         // Oversized Idempotency-Key (>200 chars)
         String longKey = "k".repeat(250);
         mockMvc.perform(post("/api/v1/jobs/" + job.getId() + "/trigger")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .header("Idempotency-Key", longKey)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
@@ -241,7 +253,7 @@ class SchedulerIntegrationTest {
 
         // Reserved prefix cron:
         mockMvc.perform(post("/api/v1/jobs/" + job.getId() + "/trigger")
-                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header(ApiKeyAuthInterceptor.HEADER_NAME, API_KEY)
                         .header("Idempotency-Key", "cron:spoofed:123")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
