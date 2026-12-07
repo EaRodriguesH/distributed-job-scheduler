@@ -27,13 +27,15 @@ public class SimulatedWorkJobHandler implements JobHandler {
                 durationMs = Math.max(10L, Math.min(30_000L, root.get("durationMs").asLong(150L)));
             }
         }
-        long stepMs = Math.min(durationMs, 250L);
+        long stepMs = Math.min(durationMs, 100L);
         long elapsed = 0L;
         while (elapsed < durationMs) {
+            if (context.isLeaseLost()) {
+                throw new InterruptedException("Lease lost during execution");
+            }
             long sleep = Math.min(stepMs, durationMs - elapsed);
             Thread.sleep(sleep);
             elapsed += sleep;
-            context.heartbeat();
         }
         return "{\"status\":\"completed\",\"durationMs\":" + durationMs + ",\"attempt\":" + context.attemptNumber() + "}";
     }

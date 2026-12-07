@@ -1,7 +1,6 @@
 package com.earhickenbick.scheduler.application.service;
 
 import com.earhickenbick.scheduler.domain.model.JobDefinition;
-import com.earhickenbick.scheduler.domain.model.JobExecution;
 import com.earhickenbick.scheduler.domain.policy.CronScheduleCalculator;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobDefinitionRepository;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobExecutionRepository;
@@ -45,17 +44,16 @@ public class JobPlannerService {
                 continue;
             }
             String deterministicKey = "cron:" + job.getId() + ":" + slot.getEpochSecond();
-            if (executionRepository.findByIdempotencyKey(deterministicKey).isEmpty()) {
-                JobExecution execution = new JobExecution(
-                        UUID.randomUUID(),
-                        job.getId(),
-                        deterministicKey,
-                        job.getMaxRetries(),
-                        job.getPayloadJson(),
-                        slot,
-                        now
-                );
-                executionRepository.save(execution);
+            int inserted = executionRepository.insertIdempotent(
+                    UUID.randomUUID(),
+                    job.getId(),
+                    deterministicKey,
+                    job.getMaxRetries(),
+                    job.getPayloadJson(),
+                    slot,
+                    now
+            );
+            if (inserted == 1) {
                 planned++;
             }
 

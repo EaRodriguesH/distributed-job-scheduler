@@ -19,8 +19,11 @@ import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -35,6 +38,7 @@ public class DistributedWorkerRunner {
     private final JobHandlerRegistry handlerRegistry;
     private final SchedulerProperties properties;
     private final ExecutorService executor;
+    private final ScheduledExecutorService heartbeatScheduler;
     private final AtomicInteger activeLeases = new AtomicInteger(0);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final String hostname;
@@ -50,6 +54,7 @@ public class DistributedWorkerRunner {
         this.handlerRegistry = handlerRegistry;
         this.properties = properties;
         this.executor = Executors.newFixedThreadPool(Math.max(1, properties.getConcurrency()));
+        this.heartbeatScheduler = Executors.newScheduledThreadPool(2);
         this.hostname = resolveHostname();
     }
 
@@ -116,33 +121,74 @@ public class DistributedWorkerRunner {
     public void executeClaimed(WorkerLeaseService.ClaimedExecution claimed) {
         JobExecution exec = claimed.execution();
         JobDefinition job = claimed.jobDefinition();
-        String workerId = properties.getId();
+        String workerId = exec.getLockedBy() != null ? exec.getLockedBy() : properties.getId();
+        UUID leaseToken = exec.getLeaseToken();
+        int attempt = exec.getAttemptCount();
         Instant started = Instant.now();
+
+        AtomicBoolean leaseLost = new AtomicBoolean(false);
+        Thread executionThread = Thread.currentThread();
+        ScheduledFuture<?> autoHeartbeat = null;
 
         try {
             if (job == null) {
-                leaseService.handleFailure(exec.getId(), workerId, "Job definition not found");
+                leaseService.handleFailure(exec.getId(), workerId, leaseToken, attempt, "Job definition not found");
                 return;
             }
-            if (!leaseService.markRunning(exec.getId(), workerId)) {
+            if (!leaseService.markRunning(exec.getId(), workerId, leaseToken, attempt)) {
                 return;
             }
-            JobHandler handler = handlerRegistry.getRequired(job.getHandlerType());
+
             int leaseSeconds = job.getLeaseDurationSeconds();
+            long renewEveryMs = Math.max(500L, (leaseSeconds * 1000L) / 3L);
+            autoHeartbeat = heartbeatScheduler.scheduleAtFixedRate(() -> {
+                try {
+                    boolean renewed = leaseService.renewHeartbeat(exec.getId(), workerId, leaseToken, attempt, leaseSeconds);
+                    if (!renewed) {
+                        leaseLost.set(true);
+                        executionThread.interrupt();
+                    }
+                } catch (Exception ex) {
+                    log.warn("Auto-heartbeat failed for execution {}: {}", exec.getId(), ex.getMessage());
+                }
+            }, renewEveryMs, renewEveryMs, TimeUnit.MILLISECONDS);
+
+            JobHandler handler = handlerRegistry.getRequired(job.getHandlerType());
             JobExecutionContext ctx = new JobExecutionContext(
                     exec.getId(),
                     job.getId(),
                     job.getName(),
-                    exec.getAttemptCount(),
+                    attempt,
                     exec.getPayloadJson(),
-                    () -> leaseService.renewHeartbeat(exec.getId(), workerId, leaseSeconds)
+                    () -> {
+                        boolean renewed = leaseService.renewHeartbeat(exec.getId(), workerId, leaseToken, attempt, leaseSeconds);
+                        if (!renewed) {
+                            leaseLost.set(true);
+                            executionThread.interrupt();
+                        }
+                    },
+                    leaseLost::get
             );
+
             String result = handler.execute(ctx);
-            leaseService.markSucceeded(exec.getId(), workerId, result, Duration.between(started, Instant.now()));
+            if (!leaseLost.get()) {
+                leaseService.markSucceeded(exec.getId(), workerId, leaseToken, attempt, result, Duration.between(started, Instant.now()));
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            if (!leaseLost.get()) {
+                leaseService.handleFailure(exec.getId(), workerId, leaseToken, attempt, "Execution interrupted");
+            }
         } catch (Exception ex) {
-            log.warn("Execution {} failed on attempt {}: {}", exec.getId(), exec.getAttemptCount(), ex.getMessage());
-            leaseService.handleFailure(exec.getId(), workerId, ex.getMessage());
+            if (!leaseLost.get()) {
+                log.warn("Execution {} failed on attempt {}: {}", exec.getId(), attempt, ex.getMessage());
+                leaseService.handleFailure(exec.getId(), workerId, leaseToken, attempt, ex.getMessage());
+            }
         } finally {
+            if (autoHeartbeat != null) {
+                autoHeartbeat.cancel(false);
+            }
+            Thread.interrupted(); // clear interrupt flag on worker thread
             activeLeases.decrementAndGet();
         }
     }
@@ -150,6 +196,7 @@ public class DistributedWorkerRunner {
     @PreDestroy
     public void shutdown() {
         shuttingDown.set(true);
+        heartbeatScheduler.shutdownNow();
         executor.shutdown();
         try {
             if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {

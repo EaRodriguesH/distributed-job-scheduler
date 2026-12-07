@@ -20,7 +20,7 @@ public class JobExecution {
     @Column(name = "job_id", nullable = false)
     private UUID jobId;
 
-    @Column(name = "idempotency_key", unique = true, length = 200)
+    @Column(name = "idempotency_key", length = 200)
     private String idempotencyKey;
 
     @Enumerated(EnumType.STRING)
@@ -41,6 +41,9 @@ public class JobExecution {
 
     @Column(name = "locked_by", length = 120)
     private String lockedBy;
+
+    @Column(name = "lease_token")
+    private UUID leaseToken;
 
     @Column(name = "lease_expires_at")
     private Instant leaseExpiresAt;
@@ -99,6 +102,7 @@ public class JobExecution {
     public String getPayloadJson() { return payloadJson; }
     public Instant getScheduledFor() { return scheduledFor; }
     public String getLockedBy() { return lockedBy; }
+    public UUID getLeaseToken() { return leaseToken; }
     public Instant getLeaseExpiresAt() { return leaseExpiresAt; }
     public Instant getHeartbeatAt() { return heartbeatAt; }
     public Instant getStartedAt() { return startedAt; }
@@ -112,6 +116,7 @@ public class JobExecution {
     public void setAttemptCount(int attemptCount) { this.attemptCount = attemptCount; }
     public void setScheduledFor(Instant scheduledFor) { this.scheduledFor = scheduledFor; }
     public void setLockedBy(String lockedBy) { this.lockedBy = lockedBy; }
+    public void setLeaseToken(UUID leaseToken) { this.leaseToken = leaseToken; }
     public void setLeaseExpiresAt(Instant leaseExpiresAt) { this.leaseExpiresAt = leaseExpiresAt; }
     public void setHeartbeatAt(Instant heartbeatAt) { this.heartbeatAt = heartbeatAt; }
     public void setStartedAt(Instant startedAt) { this.startedAt = startedAt; }

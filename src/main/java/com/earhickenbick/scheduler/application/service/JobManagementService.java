@@ -11,7 +11,7 @@ import com.earhickenbick.scheduler.domain.model.JobStatus;
 import com.earhickenbick.scheduler.domain.policy.CronScheduleCalculator;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobDefinitionRepository;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobExecutionRepository;
-import org.springframework.dao.DataIntegrityViolationException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -20,16 +20,19 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 
 @Service
 public class JobManagementService {
 
+    private static final int MAX_PAYLOAD_BYTES = 65_536;
+    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+
     private final JobDefinitionRepository jobRepository;
     private final JobExecutionRepository executionRepository;
     private final JobHandlerRegistry handlerRegistry;
     private final CronScheduleCalculator cronCalculator;
+    private final ObjectMapper objectMapper;
     private final Clock clock;
 
     public JobManagementService(
@@ -37,12 +40,14 @@ public class JobManagementService {
             JobExecutionRepository executionRepository,
             JobHandlerRegistry handlerRegistry,
             CronScheduleCalculator cronCalculator,
+            ObjectMapper objectMapper,
             Clock clock
     ) {
         this.jobRepository = jobRepository;
         this.executionRepository = executionRepository;
         this.handlerRegistry = handlerRegistry;
         this.cronCalculator = cronCalculator;
+        this.objectMapper = objectMapper;
         this.clock = clock;
     }
 
@@ -53,6 +58,7 @@ public class JobManagementService {
         }
         handlerRegistry.getRequired(cmd.handlerType());
         validateBackoff(cmd.maxRetries(), cmd.initialBackoffMs(), cmd.backoffMultiplier(), cmd.maxBackoffMs(), cmd.leaseDurationSeconds());
+        String validatedPayload = validateJsonPayload(cmd.payloadJson(), true);
         String tz = (cmd.timezone() == null || cmd.timezone().isBlank()) ? "UTC" : cmd.timezone().trim();
         cronCalculator.validate(cmd.cronExpression(), tz);
 
@@ -64,7 +70,7 @@ public class JobManagementService {
                 cmd.name().trim(),
                 cmd.description(),
                 cmd.handlerType().trim().toUpperCase(),
-                cmd.payloadJson(),
+                validatedPayload,
                 normalizeBlank(cmd.cronExpression()),
                 tz,
                 cmd.maxRetries(),
@@ -119,42 +125,37 @@ public class JobManagementService {
     @Transactional
     public TriggerResult triggerJob(UUID jobId, String idempotencyKey, String overridePayloadJson, Instant scheduledFor) {
         JobDefinition job = getJob(jobId);
-        String normalizedKey = normalizeBlank(idempotencyKey);
-
-        if (normalizedKey != null) {
-            Optional<JobExecution> existing = executionRepository.findByIdempotencyKey(normalizedKey);
-            if (existing.isPresent()) {
-                return new TriggerResult(existing.get(), false);
-            }
-        }
+        String normalizedKey = validateExternalIdempotencyKey(idempotencyKey);
+        String payload = (overridePayloadJson != null && !overridePayloadJson.isBlank())
+                ? validateJsonPayload(overridePayloadJson, false)
+                : job.getPayloadJson();
 
         Instant now = clock.instant();
         Instant runAt = scheduledFor != null ? scheduledFor : now;
-        String payload = (overridePayloadJson != null && !overridePayloadJson.isBlank())
-                ? overridePayloadJson
-                : job.getPayloadJson();
+        UUID newId = UUID.randomUUID();
+
+        if (normalizedKey != null) {
+            int inserted = executionRepository.insertIdempotent(
+                    newId, job.getId(), normalizedKey, job.getMaxRetries(), payload, runAt, now);
+            if (inserted == 1) {
+                JobExecution created = executionRepository.findById(newId).orElseThrow();
+                return new TriggerResult(created, true);
+            }
+            JobExecution existing = executionRepository.findByJobIdAndIdempotencyKey(job.getId(), normalizedKey)
+                    .orElseThrow(() -> new ConflictException("Idempotency conflict for key: " + normalizedKey));
+            return new TriggerResult(existing, false);
+        }
 
         JobExecution execution = new JobExecution(
-                UUID.randomUUID(),
+                newId,
                 job.getId(),
-                normalizedKey,
+                null,
                 job.getMaxRetries(),
                 payload,
                 runAt,
                 now
         );
-
-        try {
-            JobExecution saved = executionRepository.saveAndFlush(execution);
-            return new TriggerResult(saved, true);
-        } catch (DataIntegrityViolationException ex) {
-            if (normalizedKey != null) {
-                return executionRepository.findByIdempotencyKey(normalizedKey)
-                        .map(found -> new TriggerResult(found, false))
-                        .orElseThrow(() -> ex);
-            }
-            throw ex;
-        }
+        return new TriggerResult(executionRepository.saveAndFlush(execution), true);
     }
 
     @Transactional(readOnly = true)
@@ -176,19 +177,15 @@ public class JobManagementService {
 
     @Transactional
     public JobExecution cancelExecution(UUID executionId) {
-        JobExecution execution = getExecution(executionId);
-        if (execution.getStatus() == ExecutionStatus.SUCCEEDED
-                || execution.getStatus() == ExecutionStatus.DEAD_LETTERED
-                || execution.getStatus() == ExecutionStatus.CANCELLED) {
-            throw new ConflictException("Execution in terminal status cannot be cancelled: " + execution.getStatus());
+        if (!executionRepository.existsById(executionId)) {
+            throw new ResourceNotFoundException("Execution not found: " + executionId);
         }
-        Instant now = clock.instant();
-        execution.setStatus(ExecutionStatus.CANCELLED);
-        execution.setFinishedAt(now);
-        execution.setLockedBy(null);
-        execution.setLeaseExpiresAt(null);
-        execution.setUpdatedAt(now);
-        return executionRepository.save(execution);
+        int updated = executionRepository.cancelIfActive(executionId, clock.instant());
+        if (updated == 0) {
+            JobExecution current = getExecution(executionId);
+            throw new ConflictException("Execution in terminal status cannot be cancelled: " + current.getStatus());
+        }
+        return getExecution(executionId);
     }
 
     private void validateBackoff(int maxRetries, long initialMs, double multiplier, long maxMs, int leaseSec) {
@@ -198,12 +195,43 @@ public class JobManagementService {
         if (initialMs <= 0 || maxMs < initialMs) {
             throw new InvalidJobConfigurationException("initialBackoffMs must be > 0 and <= maxBackoffMs");
         }
-        if (multiplier < 1.0) {
-            throw new InvalidJobConfigurationException("backoffMultiplier must be >= 1.0");
+        if (!Double.isFinite(multiplier) || multiplier < 1.0 || multiplier > 100.0) {
+            throw new InvalidJobConfigurationException("backoffMultiplier must be a finite number between 1.0 and 100.0");
         }
-        if (leaseSec < 5 || leaseSec > 3600) {
-            throw new InvalidJobConfigurationException("leaseDurationSeconds must be between 5 and 3600");
+        if (leaseSec < 2 || leaseSec > 3600) {
+            throw new InvalidJobConfigurationException("leaseDurationSeconds must be between 2 and 3600");
         }
+    }
+
+    private String validateJsonPayload(String raw, boolean defaultEmpty) {
+        if (raw == null || raw.isBlank()) {
+            return defaultEmpty ? "{}" : null;
+        }
+        if (raw.length() > MAX_PAYLOAD_BYTES) {
+            throw new InvalidJobConfigurationException("payloadJson exceeds maximum size of " + MAX_PAYLOAD_BYTES + " characters");
+        }
+        try {
+            objectMapper.readTree(raw);
+            return raw;
+        } catch (Exception ex) {
+            throw new InvalidJobConfigurationException("payloadJson must be valid JSON");
+        }
+    }
+
+    private String validateExternalIdempotencyKey(String raw) {
+        String key = normalizeBlank(raw);
+        if (key == null) {
+            return null;
+        }
+        if (key.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw new InvalidJobConfigurationException(
+                    "Idempotency-Key exceeds maximum length of " + MAX_IDEMPOTENCY_KEY_LENGTH + " characters");
+        }
+        String lower = key.toLowerCase();
+        if (lower.startsWith("cron:") || lower.startsWith("dlq-requeue:")) {
+            throw new InvalidJobConfigurationException("Idempotency-Key prefix is reserved for internal scheduler use");
+        }
+        return key;
     }
 
     private String normalizeBlank(String value) {

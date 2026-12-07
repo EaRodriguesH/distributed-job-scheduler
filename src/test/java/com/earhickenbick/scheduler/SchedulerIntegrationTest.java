@@ -13,6 +13,8 @@ import com.earhickenbick.scheduler.domain.model.JobStatus;
 import com.earhickenbick.scheduler.infrastructure.persistence.DeadLetterJobRepository;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobDefinitionRepository;
 import com.earhickenbick.scheduler.infrastructure.persistence.JobExecutionRepository;
+import com.earhickenbick.scheduler.infrastructure.security.ApiKeyAuthFilter;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,6 +29,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -34,6 +37,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -50,9 +54,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Testcontainers
 @TestPropertySource(properties = {
         "scheduler.worker.enabled=false",
-        "scheduler.worker.id=test-worker-1"
+        "scheduler.worker.id=test-worker-1",
+        "scheduler.security.api-key=test-secret-api-key"
 })
 class SchedulerIntegrationTest {
+
+    private static final String API_KEY = "test-secret-api-key";
 
     @Container
     @ServiceConnection
@@ -93,6 +100,20 @@ class SchedulerIntegrationTest {
     }
 
     @Test
+    void rejectsMutatingApiRequestsWithoutValidApiKey() throws Exception {
+        mockMvc.perform(post("/api/v1/jobs")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"unauth\",\"handlerType\":\"NOOP\"}"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post("/api/v1/jobs")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, "wrong-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"unauth\",\"handlerType\":\"NOOP\"}"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
     void apiCreatesPausesResumesAndTriggersJobIdempotently() throws Exception {
         String createBody = """
                 {
@@ -110,6 +131,7 @@ class SchedulerIntegrationTest {
                 """;
 
         String response = mockMvc.perform(post("/api/v1/jobs")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(createBody))
                 .andExpect(status().isCreated())
@@ -117,18 +139,21 @@ class SchedulerIntegrationTest {
                 .andExpect(jsonPath("$.status").value("ACTIVE"))
                 .andReturn().getResponse().getContentAsString();
 
-        String jobId = com.fasterxml.jackson.databind.json.JsonMapper.builder().build()
-                .readTree(response).get("id").asText();
+        var mapper = JsonMapper.builder().build();
+        String jobId = mapper.readTree(response).get("id").asText();
 
-        mockMvc.perform(post("/api/v1/jobs/" + jobId + "/pause"))
+        mockMvc.perform(post("/api/v1/jobs/" + jobId + "/pause")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PAUSED"));
 
-        mockMvc.perform(post("/api/v1/jobs/" + jobId + "/resume"))
+        mockMvc.perform(post("/api/v1/jobs/" + jobId + "/resume")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("ACTIVE"));
 
         String firstTrigger = mockMvc.perform(post("/api/v1/jobs/" + jobId + "/trigger")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
                         .header("Idempotency-Key", "manual-run-001")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
@@ -136,13 +161,13 @@ class SchedulerIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
 
         String secondTrigger = mockMvc.perform(post("/api/v1/jobs/" + jobId + "/trigger")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
                         .header("Idempotency-Key", "manual-run-001")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
 
-        var mapper = com.fasterxml.jackson.databind.json.JsonMapper.builder().build();
         assertThat(mapper.readTree(firstTrigger).get("id").asText())
                 .isEqualTo(mapper.readTree(secondTrigger).get("id").asText());
         assertThat(mapper.readTree(secondTrigger).get("idempotencyKey").asText())
@@ -151,8 +176,135 @@ class SchedulerIntegrationTest {
     }
 
     @Test
+    void idempotencyIsScopedPerJobAndSafeUnderConcurrency() throws Exception {
+        JobDefinition jobA = createTestJob("job-alpha", "NOOP", "{}", 2, 100, 20);
+        JobDefinition jobB = createTestJob("job-beta", "NOOP", "{}", 2, 100, 20);
+
+        // Same key across two different jobs creates two distinct executions
+        var execA = jobService.triggerJob(jobA.getId(), "shared-key-1", null, null);
+        var execB = jobService.triggerJob(jobB.getId(), "shared-key-1", null, null);
+        assertThat(execA.created()).isTrue();
+        assertThat(execB.created()).isTrue();
+        assertThat(execA.execution().getId()).isNotEqualTo(execB.execution().getId());
+
+        // 20 concurrent triggers on the same job with the same key: 0 errors, 1 execution
+        int concurrency = 20;
+        ExecutorService pool = Executors.newFixedThreadPool(concurrency);
+        CountDownLatch ready = new CountDownLatch(concurrency);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Callable<JobManagementService.TriggerResult>> tasks = new ArrayList<>();
+        for (int i = 0; i < concurrency; i++) {
+            tasks.add(() -> {
+                ready.countDown();
+                start.await();
+                return jobService.triggerJob(jobA.getId(), "concurrent-key-99", null, null);
+            });
+        }
+        List<Future<JobManagementService.TriggerResult>> futures = tasks.stream().map(pool::submit).toList();
+        ready.await();
+        start.countDown();
+
+        Set<UUID> ids = new HashSet<>();
+        long createdCount = 0;
+        for (Future<JobManagementService.TriggerResult> f : futures) {
+            JobManagementService.TriggerResult res = f.get();
+            ids.add(res.execution().getId());
+            if (res.created()) {
+                createdCount++;
+            }
+        }
+        pool.shutdown();
+
+        assertThat(ids).hasSize(1);
+        assertThat(createdCount).isEqualTo(1);
+    }
+
+    @Test
+    void validatesInputsAndRejectsReservedPrefixesAndInvalidSort() throws Exception {
+        // Invalid JSON payload on create
+        mockMvc.perform(post("/api/v1/jobs")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"bad-json\",\"handlerType\":\"NOOP\",\"payloadJson\":\"{not-json\"}"))
+                .andExpect(status().isBadRequest());
+
+        JobDefinition job = createTestJob("valid-job", "NOOP", "{}", 2, 100, 20);
+
+        // Oversized Idempotency-Key (>200 chars)
+        String longKey = "k".repeat(250);
+        mockMvc.perform(post("/api/v1/jobs/" + job.getId() + "/trigger")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header("Idempotency-Key", longKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest());
+
+        // Reserved prefix cron:
+        mockMvc.perform(post("/api/v1/jobs/" + job.getId() + "/trigger")
+                        .header(ApiKeyAuthFilter.HEADER_NAME, API_KEY)
+                        .header("Idempotency-Key", "cron:spoofed:123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest());
+
+        // Invalid sort parameter -> 400
+        mockMvc.perform(get("/api/v1/executions?sort=nonExistentField"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void fencingPreventsStaleAttemptAndCancellationFromBeingOverwritten() {
+        JobDefinition job = createTestJob("fencing-job", "NOOP", "{}", 3, 50, 10);
+        JobExecution exec = jobService.triggerJob(job.getId(), "fence-001", null, Instant.now().minusSeconds(1)).execution();
+
+        // Attempt 1 claimed by worker-alpha
+        JobExecution attempt1 = leaseService.claimBatch("worker-alpha", 5).getFirst().execution();
+        UUID staleToken = attempt1.getLeaseToken();
+        assertThat(leaseService.markRunning(exec.getId(), "worker-alpha", staleToken, 1)).isTrue();
+
+        // Simulate lease expiration + reclaim + re-claim by the SAME worker (worker-alpha)
+        JobExecution dbExec = executionRepository.findById(exec.getId()).orElseThrow();
+        dbExec.setLeaseExpiresAt(Instant.now().minusSeconds(5));
+        executionRepository.save(dbExec);
+        assertThat(leaseService.reclaimExpiredLeases(10)).isEqualTo(1);
+
+        JobExecution afterReclaim = executionRepository.findById(exec.getId()).orElseThrow();
+        afterReclaim.setScheduledFor(Instant.now().minusSeconds(1));
+        executionRepository.save(afterReclaim);
+
+        JobExecution attempt2 = leaseService.claimBatch("worker-alpha", 5).getFirst().execution();
+        assertThat(attempt2.getAttemptCount()).isEqualTo(2);
+        assertThat(attempt2.getLeaseToken()).isNotEqualTo(staleToken);
+
+        // Stale attempt 1 tries to renew and succeed -> MUST BE REJECTED
+        assertThat(leaseService.renewHeartbeat(exec.getId(), "worker-alpha", staleToken, 1, 30)).isFalse();
+        assertThat(leaseService.markSucceeded(exec.getId(), "worker-alpha", staleToken, 1, "{}", Duration.ofMillis(10))).isFalse();
+        assertThat(executionRepository.findById(exec.getId()).orElseThrow().getStatus()).isEqualTo(ExecutionStatus.LEASED);
+
+        // Cancel execution -> attempt 2 tries to markSucceeded -> MUST NOT OVERWRITE CANCELLED
+        jobService.cancelExecution(exec.getId());
+        assertThat(leaseService.markSucceeded(exec.getId(), "worker-alpha", attempt2.getLeaseToken(), 2, "{}", Duration.ofMillis(10))).isFalse();
+        assertThat(executionRepository.findById(exec.getId()).orElseThrow().getStatus()).isEqualTo(ExecutionStatus.CANCELLED);
+    }
+
+    @Test
+    void runnerAutoHeartbeatsLongRunningHandlerBeyondLeaseDuration() {
+        JobDefinition job = createTestJob("long-job", "SIMULATED_WORK", "{\"durationMs\":2600}", 2, 100, 2);
+        JobExecution exec = jobService.triggerJob(job.getId(), "long-001", null, Instant.now().minusSeconds(1)).execution();
+
+        WorkerLeaseService.ClaimedExecution claimed = leaseService.claimBatch("test-worker-1", 5).getFirst();
+        Instant initialExpiry = claimed.execution().getLeaseExpiresAt();
+
+        workerRunner.executeClaimed(claimed);
+
+        JobExecution finished = executionRepository.findById(exec.getId()).orElseThrow();
+        assertThat(finished.getStatus()).isEqualTo(ExecutionStatus.SUCCEEDED);
+        assertThat(finished.getHeartbeatAt()).isAfter(initialExpiry.minusSeconds(2));
+    }
+
+    @Test
     void concurrentWorkersClaimDistinctExecutionsWithoutDuplicates() throws Exception {
-        JobDefinition job = createTestJob("concurrent-job", "NOOP", "{}", 2, 100);
+        JobDefinition job = createTestJob("concurrent-job", "NOOP", "{}", 2, 100, 20);
         for (int i = 0; i < 12; i++) {
             jobService.triggerJob(job.getId(), "batch-key-" + i, null, Instant.now().minusSeconds(1));
         }
@@ -183,7 +335,7 @@ class SchedulerIntegrationTest {
 
     @Test
     void retriesWithBackoffAndRecoversOnSecondAttempt() {
-        JobDefinition job = createTestJob("transient-job", "FAIL_UNTIL_ATTEMPT", "{\"succeedOnAttempt\":2}", 3, 50);
+        JobDefinition job = createTestJob("transient-job", "FAIL_UNTIL_ATTEMPT", "{\"succeedOnAttempt\":2}", 3, 50, 20);
         JobExecution exec = jobService.triggerJob(job.getId(), "retry-001", null, Instant.now().minusSeconds(1)).execution();
 
         List<WorkerLeaseService.ClaimedExecution> firstClaim = leaseService.claimBatch("test-worker-1", 5);
@@ -210,15 +362,13 @@ class SchedulerIntegrationTest {
 
     @Test
     void movesExhaustedExecutionToDeadLetterQueueAndSupportsRequeue() throws Exception {
-        JobDefinition job = createTestJob("always-fail-job", "ALWAYS_FAIL", "{}", 1, 50);
+        JobDefinition job = createTestJob("always-fail-job", "ALWAYS_FAIL", "{}", 1, 50, 20);
         JobExecution exec = jobService.triggerJob(job.getId(), "dlq-001", null, Instant.now().minusSeconds(1)).execution();
 
-        // Attempt 1 -> RETRY_SCHEDULED
         workerRunner.executeClaimed(leaseService.claimBatch("test-worker-1", 5).getFirst());
         JobExecution retrying = executionRepository.findById(exec.getId()).orElseThrow();
         assertThat(retrying.getStatus()).isEqualTo(ExecutionStatus.RETRY_SCHEDULED);
 
-        // Attempt 2 (exceeds maxRetries=1) -> DEAD_LETTERED
         retrying.setScheduledFor(Instant.now().minusSeconds(1));
         executionRepository.save(retrying);
         workerRunner.executeClaimed(leaseService.claimBatch("test-worker-1", 5).getFirst());
@@ -238,33 +388,6 @@ class SchedulerIntegrationTest {
         assertThat(requeued.getStatus()).isEqualTo(ExecutionStatus.PENDING);
         assertThat(dlqRepository.findById(dlqItem.getId()).orElseThrow().getRequeuedExecutionId())
                 .isEqualTo(requeued.getId());
-    }
-
-    @Test
-    void renewsHeartbeatAndReclaimsExpiredLease() {
-        JobDefinition job = createTestJob("lease-job", "NOOP", "{}", 2, 100);
-        JobExecution exec = jobService.triggerJob(job.getId(), "lease-001", null, Instant.now().minusSeconds(1)).execution();
-
-        leaseService.claimBatch("worker-alpha", 5);
-        Instant initialExpiry = executionRepository.findById(exec.getId()).orElseThrow().getLeaseExpiresAt();
-
-        boolean renewed = leaseService.renewHeartbeat(exec.getId(), "worker-alpha", 120);
-        assertThat(renewed).isTrue();
-        Instant renewedExpiry = executionRepository.findById(exec.getId()).orElseThrow().getLeaseExpiresAt();
-        assertThat(renewedExpiry).isAfter(initialExpiry);
-
-        // Simulate crashed worker by backdating lease_expires_at
-        JobExecution leased = executionRepository.findById(exec.getId()).orElseThrow();
-        leased.setLeaseExpiresAt(Instant.now().minusSeconds(10));
-        executionRepository.save(leased);
-
-        int reclaimed = leaseService.reclaimExpiredLeases(10);
-        assertThat(reclaimed).isEqualTo(1);
-
-        JobExecution afterReclaim = executionRepository.findById(exec.getId()).orElseThrow();
-        assertThat(afterReclaim.getStatus()).isEqualTo(ExecutionStatus.RETRY_SCHEDULED);
-        assertThat(afterReclaim.getLockedBy()).isNull();
-        assertThat(afterReclaim.getLastError()).contains("Worker lease expired");
     }
 
     @Test
@@ -304,7 +427,7 @@ class SchedulerIntegrationTest {
                         .contains("scheduler_jobs_claimed_total"));
     }
 
-    private JobDefinition createTestJob(String name, String handlerType, String payload, int maxRetries, long initialBackoffMs) {
+    private JobDefinition createTestJob(String name, String handlerType, String payload, int maxRetries, long initialBackoffMs, int leaseSeconds) {
         return jobService.createJob(new JobManagementService.CreateJobCommand(
                 name,
                 "Test job " + name,
@@ -316,7 +439,7 @@ class SchedulerIntegrationTest {
                 initialBackoffMs,
                 2.0,
                 5000,
-                20
+                leaseSeconds
         ));
     }
 }

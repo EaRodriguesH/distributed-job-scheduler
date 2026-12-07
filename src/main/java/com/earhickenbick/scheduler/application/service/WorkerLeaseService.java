@@ -76,12 +76,13 @@ public class WorkerLeaseService {
             exec.setStatus(ExecutionStatus.LEASED);
             exec.setAttemptCount(exec.getAttemptCount() + 1);
             exec.setLockedBy(workerId);
+            exec.setLeaseToken(UUID.randomUUID());
             exec.setHeartbeatAt(now);
             exec.setLeaseExpiresAt(now.plusSeconds(leaseSeconds));
             exec.setUpdatedAt(now);
         }
 
-        executionRepository.saveAll(claimed);
+        executionRepository.saveAllAndFlush(claimed);
         metrics.recordClaimed(claimed.size());
 
         return claimed.stream()
@@ -90,77 +91,77 @@ public class WorkerLeaseService {
     }
 
     @Transactional
-    public boolean markRunning(UUID executionId, String workerId) {
-        return executionRepository.findById(executionId)
-                .filter(exec -> workerId.equals(exec.getLockedBy()) && exec.getStatus() == ExecutionStatus.LEASED)
-                .map(exec -> {
-                    Instant now = clock.instant();
-                    exec.setStatus(ExecutionStatus.RUNNING);
-                    exec.setStartedAt(now);
-                    exec.setHeartbeatAt(now);
-                    exec.setUpdatedAt(now);
-                    executionRepository.save(exec);
-                    return true;
-                })
-                .orElse(false);
+    public boolean markRunning(UUID executionId, String workerId, UUID leaseToken, int attemptCount) {
+        if (leaseToken == null) {
+            return false;
+        }
+        return executionRepository.transitionToRunning(
+                executionId, workerId, leaseToken, attemptCount, clock.instant()) == 1;
     }
 
     @Transactional
-    public boolean renewHeartbeat(UUID executionId, String workerId, int extendSeconds) {
-        return executionRepository.findById(executionId)
-                .filter(exec -> workerId.equals(exec.getLockedBy())
-                        && (exec.getStatus() == ExecutionStatus.LEASED || exec.getStatus() == ExecutionStatus.RUNNING))
-                .map(exec -> {
-                    Instant now = clock.instant();
-                    exec.setHeartbeatAt(now);
-                    exec.setLeaseExpiresAt(now.plusSeconds(extendSeconds));
-                    exec.setUpdatedAt(now);
-                    executionRepository.save(exec);
-                    metrics.recordHeartbeat();
-                    return true;
-                })
-                .orElse(false);
+    public boolean renewHeartbeat(UUID executionId, String workerId, UUID leaseToken, int attemptCount, int extendSeconds) {
+        if (leaseToken == null) {
+            return false;
+        }
+        Instant now = clock.instant();
+        int updated = executionRepository.renewLease(
+                executionId, workerId, leaseToken, attemptCount, now, now.plusSeconds(extendSeconds));
+        if (updated == 1) {
+            metrics.recordHeartbeat();
+            return true;
+        }
+        return false;
     }
 
     @Transactional
-    public void markSucceeded(UUID executionId, String workerId, String resultJson, Duration duration) {
-        executionRepository.findById(executionId).ifPresent(exec -> {
-            if (!workerId.equals(exec.getLockedBy())) {
-                return;
-            }
-            Instant now = clock.instant();
-            exec.setStatus(ExecutionStatus.SUCCEEDED);
-            exec.setResultJson(resultJson);
-            exec.setLastError(null);
-            exec.setFinishedAt(now);
-            exec.setLockedBy(null);
-            exec.setLeaseExpiresAt(null);
-            exec.setUpdatedAt(now);
-            executionRepository.save(exec);
+    public boolean markSucceeded(UUID executionId, String workerId, UUID leaseToken, int attemptCount, String resultJson, Duration duration) {
+        if (leaseToken == null) {
+            return false;
+        }
+        int updated = executionRepository.transitionToSucceeded(
+                executionId, workerId, leaseToken, attemptCount, resultJson, clock.instant());
+        if (updated == 1) {
             metrics.recordSucceeded(duration);
-        });
+            return true;
+        }
+        return false;
     }
 
     @Transactional
-    public void handleFailure(UUID executionId, String workerId, String errorMessage) {
-        executionRepository.findById(executionId).ifPresent(exec -> {
-            if (workerId != null && !workerId.equals(exec.getLockedBy())) {
-                return;
-            }
-            applyFailureTransition(exec, errorMessage);
-        });
+    public boolean handleFailure(UUID executionId, String workerId, UUID leaseToken, int attemptCount, String errorMessage) {
+        if (leaseToken == null) {
+            return false;
+        }
+        JobExecution exec = executionRepository.findById(executionId).orElse(null);
+        if (exec == null) {
+            return false;
+        }
+        return applyFencedFailureTransition(exec, workerId, leaseToken, attemptCount, errorMessage);
     }
 
     @Transactional
     public int reclaimExpiredLeases(int batchSize) {
         Instant now = clock.instant();
         List<JobExecution> expired = executionRepository.findExpiredLeasesForUpdate(now, batchSize);
+        int reclaimed = 0;
         for (JobExecution exec : expired) {
-            String previousOwner = exec.getLockedBy();
-            applyFailureTransition(exec, "Worker lease expired (previous owner: " + previousOwner + ")");
+            if (exec.getLockedBy() == null || exec.getLeaseToken() == null) {
+                continue;
+            }
+            boolean transitioned = applyFencedFailureTransition(
+                    exec,
+                    exec.getLockedBy(),
+                    exec.getLeaseToken(),
+                    exec.getAttemptCount(),
+                    "Worker lease expired (previous owner: " + exec.getLockedBy() + ")"
+            );
+            if (transitioned) {
+                reclaimed++;
+            }
         }
-        metrics.recordLeasesReclaimed(expired.size());
-        return expired.size();
+        metrics.recordLeasesReclaimed(reclaimed);
+        return reclaimed;
     }
 
     @Transactional
@@ -177,31 +178,36 @@ public class WorkerLeaseService {
         return workerNodeRepository.findAllByOrderByLastHeartbeatAtDesc();
     }
 
-    private void applyFailureTransition(JobExecution exec, String errorMessage) {
+    private boolean applyFencedFailureTransition(
+            JobExecution exec,
+            String workerId,
+            UUID leaseToken,
+            int attemptCount,
+            String errorMessage
+    ) {
         Instant now = clock.instant();
+        String truncated = truncate(errorMessage, 2000);
         JobDefinition job = jobRepository.findById(exec.getJobId()).orElse(null);
 
-        exec.setLastError(truncate(errorMessage, 2000));
-        exec.setLockedBy(null);
-        exec.setLeaseExpiresAt(null);
-        exec.setUpdatedAt(now);
-
-        boolean canRetry = exec.getAttemptCount() <= exec.getMaxRetries();
+        boolean canRetry = attemptCount <= exec.getMaxRetries();
         if (canRetry) {
             long initialMs = job != null ? job.getInitialBackoffMs() : 1000L;
             double multiplier = job != null ? job.getBackoffMultiplier() : 2.0;
             long maxMs = job != null ? job.getMaxBackoffMs() : 60_000L;
 
-            Duration delay = backoffPolicy.nextDelay(Math.max(1, exec.getAttemptCount()), initialMs, multiplier, maxMs);
-            exec.setStatus(ExecutionStatus.RETRY_SCHEDULED);
-            exec.setScheduledFor(now.plus(delay));
-            executionRepository.save(exec);
-            metrics.recordRetried();
-        } else {
-            exec.setStatus(ExecutionStatus.DEAD_LETTERED);
-            exec.setFinishedAt(now);
-            executionRepository.save(exec);
+            Duration delay = backoffPolicy.nextDelay(Math.max(1, attemptCount), initialMs, multiplier, maxMs);
+            int updated = executionRepository.transitionToRetry(
+                    exec.getId(), workerId, leaseToken, attemptCount, truncated, now.plus(delay), now);
+            if (updated == 1) {
+                metrics.recordRetried();
+                return true;
+            }
+            return false;
+        }
 
+        int updated = executionRepository.transitionToDeadLetter(
+                exec.getId(), workerId, leaseToken, attemptCount, truncated, now);
+        if (updated == 1) {
             if (dlqRepository.findByExecutionId(exec.getId()).isEmpty()) {
                 String jobName = job != null ? job.getName() : "unknown";
                 DeadLetterJob dlq = new DeadLetterJob(
@@ -210,14 +216,16 @@ public class WorkerLeaseService {
                         exec.getJobId(),
                         jobName,
                         exec.getPayloadJson(),
-                        exec.getLastError() != null ? exec.getLastError() : "Max retries exceeded",
-                        exec.getAttemptCount(),
+                        truncated,
+                        attemptCount,
                         now
                 );
                 dlqRepository.save(dlq);
             }
             metrics.recordDeadLettered();
+            return true;
         }
+        return false;
     }
 
     private String truncate(String text, int maxLen) {

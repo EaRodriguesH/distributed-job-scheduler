@@ -23,6 +23,8 @@ spring:
     locations: classpath:db/migration
 
 scheduler:
+  security:
+    api-key: ${SCHEDULER_API_KEY:dev-local-api-key-change-me}
   worker:
     enabled: ${SCHEDULER_WORKER_ENABLED:true}
     id: ${SCHEDULER_WORKER_ID:worker-local-1}
@@ -41,7 +43,7 @@ management:
         include: health,info,metrics,prometheus
   endpoint:
     health:
-      show-details: always
+      show-details: never
   metrics:
     tags:
       application: ${spring.application.name}

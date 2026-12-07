@@ -16,5 +16,5 @@ public record CreateJobRequest(
         @Min(10) Long initialBackoffMs,
         Double backoffMultiplier,
         @Min(10) Long maxBackoffMs,
-        @Min(5) @Max(3600) Integer leaseDurationSeconds
+        @Min(2) @Max(3600) Integer leaseDurationSeconds
 ) {}
